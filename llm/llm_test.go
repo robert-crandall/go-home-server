@@ -837,6 +837,8 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("ANTHROPIC_MODEL", "claude-x")
 	t.Setenv("XAI_API_KEY", "")
 	t.Setenv("XAI_MODEL", "")
+	t.Setenv("OPENROUTER_API_KEY", "sk-or-v1-test")
+	t.Setenv("OPENROUTER_MODEL", "anthropic/claude-sonnet-4.5")
 
 	cfg := ConfigFromEnv()
 	if cfg.Default != Anthropic {
@@ -850,5 +852,8 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	if cfg.XAI.configured() {
 		t.Errorf("XAI = %+v, want unconfigured", cfg.XAI)
+	}
+	if cfg.OpenRouter.APIKey != "sk-or-v1-test" || cfg.OpenRouter.Model != "anthropic/claude-sonnet-4.5" {
+		t.Errorf("OpenRouter = %+v", cfg.OpenRouter)
 	}
 }

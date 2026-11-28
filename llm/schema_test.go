@@ -139,6 +139,7 @@ func TestOpenAICompatibleSendsTheSchemaAsResponseFormat(t *testing.T) {
 	}{
 		{OpenAI, Config{OpenAI: ProviderConfig{APIKey: "sk-oai", Model: "gpt-test"}}},
 		{XAI, Config{XAI: ProviderConfig{APIKey: "xai-key", Model: "grok-test"}}},
+		{OpenRouter, Config{OpenRouter: ProviderConfig{APIKey: "sk-or-v1-test", Model: "openai/gpt-4o-mini"}}},
 		{LMStudio, Config{LMStudio: LMStudioConfig{BaseURL: "http://localhost:1234", Model: "local-model", TTLSeconds: 300}}},
 	} {
 		t.Run(string(tc.id), func(t *testing.T) {
@@ -178,6 +179,20 @@ func TestOpenAICompatibleSendsTheSchemaAsResponseFormat(t *testing.T) {
 			} else if _, ok := (*got)["ttl"]; ok {
 				t.Errorf("hosted structured request carries ttl: %v", *got)
 			}
+			if tc.id == OpenRouter {
+				prov, _ := (*got)["provider"].(map[string]any)
+				if prov["require_parameters"] != true {
+					t.Errorf("OpenRouter structured request provider = %v, want require_parameters: true", (*got)["provider"])
+				}
+				if _, ok := (*got)["max_tokens"]; !ok {
+					t.Errorf("OpenRouter structured request missing max_tokens: %v", *got)
+				}
+				if _, ok := (*got)["max_completion_tokens"]; ok {
+					t.Errorf("OpenRouter structured request carries max_completion_tokens: %v", *got)
+				}
+			} else if _, ok := (*got)["provider"]; ok {
+				t.Errorf("%s structured request carries provider: %v", tc.id, *got)
+			}
 		})
 	}
 }
@@ -207,7 +222,13 @@ func TestRequestsWithoutASchemaCarryNoSchemaFields(t *testing.T) {
 			OpenAI,
 			Config{OpenAI: ProviderConfig{APIKey: "sk-oai", Model: "gpt-test"}},
 			`{"choices":[{"message":{"content":"hi"}}]}`,
-			[]string{"response_format"},
+			[]string{"response_format", "provider"},
+		},
+		{
+			OpenRouter,
+			Config{OpenRouter: ProviderConfig{APIKey: "sk-or-v1-test", Model: "openai/gpt-4o-mini"}},
+			`{"choices":[{"message":{"content":"hi"}}]}`,
+			[]string{"response_format", "provider"},
 		},
 	} {
 		t.Run(string(tc.id), func(t *testing.T) {

@@ -29,7 +29,7 @@ go-home-server/
   server/            # chi + huma bootstrap, embedded-SPA serving, graceful shutdown
   apisec/            # the OpenAPI security requirements to put on an app's own operations
   apiclient/         # tiny bearer-token HTTP client for scripts and MCP tools
-  llm/               # OpenAI / Anthropic / xAI / LM Studio completions
+  llm/               # OpenAI / Anthropic / xAI / OpenRouter / LM Studio completions
   mcp/               # dual-mode (CLI + MCP-over-stdio) harness wrapping the Go MCP SDK
   cmd/vapid/         # generate a VAPID key pair for web push
   cmd/token/         # mint an API token over the app's own HTTP API
@@ -130,9 +130,9 @@ go-home-server/
   `auth.RequireUser` documents itself identically. `User` includes bearer only
   when API tokens are enabled, so the spec never references an undeclared
   scheme. See [The API-first loop](#the-api-first-loop).
-- **LLM calls** - one small client for OpenAI, Anthropic, xAI, and LM Studio.
-  An app switches providers with a field on the request instead of separate HTTP
-  clients. `llm.New(llm.ConfigFromEnv())`, then
+- **LLM calls** - one small client for OpenAI, Anthropic, xAI, OpenRouter, and
+  LM Studio. An app switches providers with a field on the request instead of
+  separate HTTP clients. `llm.New(llm.ConfigFromEnv())`, then
   `client.Complete(ctx, llm.Request{...})`, or `client.Stream(...)` to relay
   text as it's generated. Set `Request.Schema` to get a JSON object back instead
   of prose. It owns transport only - prompts stay in the app. See
@@ -555,9 +555,9 @@ No `env` block needed - that's what `~/.config/my-app.json` is for.
 
 ## Calling an LLM
 
-The `llm` package talks to OpenAI, Anthropic, xAI, and LM Studio through one
-interface, so an app that wants to switch providers changes a field instead of
-maintaining separate HTTP clients.
+The `llm` package talks to OpenAI, Anthropic, xAI, OpenRouter, and LM Studio
+through one interface, so an app that wants to switch providers changes a field
+instead of maintaining separate HTTP clients.
 
 The seam is the same one the MCP harness uses: **this package owns transport
 only.** Auth headers, request/response shapes, provider selection, and the error
@@ -584,7 +584,7 @@ Switching provider is a per-request field:
 
 ```go
 resp, err := client.Complete(ctx, llm.Request{
-    Provider:  llm.Anthropic, // or llm.OpenAI, llm.XAI, llm.LMStudio
+    Provider:  llm.Anthropic, // or llm.OpenAI, llm.XAI, llm.OpenRouter, llm.LMStudio
     Model:     "some-model",  // optional; falls back to the configured one
     Messages:  msgs,
     MaxTokens: 1024,
@@ -612,6 +612,7 @@ LLM_PROVIDER=anthropic        # default provider; optional (see below)
 OPENAI_API_KEY=...            # OPENAI_MODEL=...
 ANTHROPIC_API_KEY=...         # ANTHROPIC_MODEL=...
 XAI_API_KEY=...               # XAI_MODEL=...
+OPENROUTER_API_KEY=...        # OPENROUTER_MODEL=...
 ```
 
 A hosted provider with no key simply isn't available. LM Studio is enabled by
@@ -619,6 +620,28 @@ its server address instead (see below). `LLM_PROVIDER` is optional when
 exactly one provider is configured - the single-provider case needs no default.
 With multiple providers and no `LLM_PROVIDER`, a request that doesn't name a
 provider is an error, because the config genuinely became ambiguous.
+
+### OpenRouter
+
+Route calls through [OpenRouter](https://openrouter.ai) with a hosted key and
+provider-prefixed model slug:
+
+```bash
+LLM_PROVIDER=openrouter
+OPENROUTER_API_KEY=sk-or-v1-...
+OPENROUTER_MODEL=anthropic/claude-sonnet-4.5
+```
+
+Requests go to `https://openrouter.ai/api/v1/chat/completions` with
+`max_tokens` (the parameter most OpenRouter upstream endpoints advertise).
+When `Request.Schema` is set, the client also sends
+`provider: {"require_parameters": true}` so OpenRouter only routes to endpoints
+that declare support for `response_format` (returning a `404` `*llm.Error` if no
+endpoint supports the requested parameters) - leave `Temperature` nil when
+targeting reasoning models or endpoints that do not support `temperature`.
+Because OpenRouter can emit an error payload after HTTP 200 headers are already
+sent on both `Complete` and `Stream`, those post-200 failures surface as plain
+errors rather than `*llm.Error`.
 
 ### LM Studio
 
@@ -805,14 +828,16 @@ Three more things:
   of a schema is invalid JSON by construction, so handing it back as success is
   the exact silent corruption the schema was meant to remove. Anthropic
   requires `stop_reason: "end_turn"` for Sonnet 5.5 native JSON and `"tool_use"`
-  for forced tools. OpenAI/xAI/LM Studio require `finish_reason: "stop"`.
-  Every other reason, including one a provider adds later, is an error. A successful
-  structured response must also be one valid JSON object. There's no retry
-  and no JSON repair.
+  for forced tools. OpenAI/xAI/OpenRouter/LM Studio require
+  `finish_reason: "stop"`. Every other reason, including one a provider adds
+  later, is an error. A successful structured response must also be one valid
+  JSON object. There's no retry and no JSON repair.
 
-There's no fallback either. If the model can't do this, the provider's 400 comes
-back with the model named and the provider's own reason attached - not a quiet
-free-form completion an app would parse as JSON and fail on.
+There's no fallback either. If the model can't do this, the provider's 400 or
+422 comes back with the model named and the provider's own reason attached (on
+OpenRouter, `provider.require_parameters` produces a `404` `*llm.Error` carrying
+OpenRouter's error body when no endpoint supports the requested parameters) -
+not a quiet free-form completion an app would parse as JSON and fail on.
 
 ### Streaming
 
@@ -876,13 +901,14 @@ if errors.As(err, &apiErr) && apiErr.Status == 429 {
 }
 ```
 
-That's a non-2xx response. A failure a provider reports mid-stream, after its
-200 headers are already out, comes back as a plain error - there's no status
-left to attach.
+That's a non-2xx response. A failure a provider reports after its 200 headers
+are already out (mid-stream on any provider, or on OpenRouter `Complete` calls)
+comes back as a plain error - there's no wire status left to attach.
 
 Note the package targets OpenAI's Chat Completions endpoint rather than the
-newer Responses API. Chat Completions is what xAI and LM Studio implement, so
-it's the common denominator that lets these providers share one transport.
+newer Responses API. Chat Completions is what xAI, OpenRouter, and LM Studio
+implement, so it's the common denominator that lets these providers share one
+transport.
 It's labeled legacy but supported, with no announced shutdown - and if that
 changes, it's one fix here that every app picks up with `go get -u`.
 

@@ -141,7 +141,7 @@ func TestLMStudioConfigFromEnv(t *testing.T) {
 		{"-1", 0, true}, {"abc", 0, true}, {"1.5", 0, true}, {"999999999999999999999999", 0, true},
 	} {
 		t.Run(tc.raw, func(t *testing.T) {
-			for _, name := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY"} {
+			for _, name := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY"} {
 				t.Setenv(name, "")
 			}
 			t.Setenv("LLM_PROVIDER", " lmstudio ")
@@ -230,7 +230,7 @@ func TestLMStudioStructuredFailures(t *testing.T) {
 }
 
 func TestHostedRequestsIgnoreLMStudioConfig(t *testing.T) {
-	for _, id := range []ProviderID{OpenAI, XAI, Anthropic} {
+	for _, id := range []ProviderID{OpenAI, XAI, OpenRouter, Anthropic} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", id, stream), func(t *testing.T) {
 				var got map[string]any
@@ -242,8 +242,14 @@ func TestHostedRequestsIgnoreLMStudioConfig(t *testing.T) {
 						if r.Header.Get("x-api-key") != "hosted-key" || r.Header.Get("Authorization") != "" || r.URL.Path != "/v1/messages" {
 							t.Errorf("Anthropic request = %s, headers = %v", r.URL.Path, r.Header)
 						}
-					} else if r.Header.Get("Authorization") != "Bearer hosted-key" || r.URL.Path != "/v1/chat/completions" {
-						t.Errorf("hosted request = %s, headers = %v", r.URL.Path, r.Header)
+					} else {
+						wantPath := "/v1/chat/completions"
+						if id == OpenRouter {
+							wantPath = "/api/v1/chat/completions"
+						}
+						if r.Header.Get("Authorization") != "Bearer hosted-key" || r.URL.Path != wantPath {
+							t.Errorf("hosted request = %s, want %s, headers = %v", r.URL.Path, wantPath, r.Header)
+						}
 					}
 					if stream {
 						w.Header().Set("Content-Type", "text/event-stream")
@@ -264,7 +270,7 @@ func TestHostedRequestsIgnoreLMStudioConfig(t *testing.T) {
 				defer srv.Close()
 				hosted := ProviderConfig{APIKey: "hosted-key", Model: "hosted-model"}
 				c := testClient(t, Config{
-					Default: id, OpenAI: hosted, XAI: hosted, Anthropic: hosted,
+					Default: id, OpenAI: hosted, XAI: hosted, OpenRouter: hosted, Anthropic: hosted,
 					LMStudio: LMStudioConfig{BaseURL: srv.URL, APIKey: "local-key", TTLSeconds: 300},
 				}, srv)
 				req := Request{Messages: []Message{{Role: User, Content: "hi"}}, MaxTokens: 64}
@@ -274,7 +280,7 @@ func TestHostedRequestsIgnoreLMStudioConfig(t *testing.T) {
 					mustComplete(t, c, req)
 				}
 				tokenKey := "max_completion_tokens"
-				if id == Anthropic {
+				if id == Anthropic || id == OpenRouter {
 					tokenKey = "max_tokens"
 				}
 				want := map[string]any{
