@@ -10,8 +10,9 @@ import (
 
 // Hosted endpoints stay fixed; only LM Studio takes an operator-configured URL.
 const (
-	openAIBaseURL = "https://api.openai.com"
-	xaiBaseURL    = "https://api.x.ai"
+	openAIBaseURL     = "https://api.openai.com"
+	xaiBaseURL        = "https://api.x.ai"
+	openRouterBaseURL = "https://openrouter.ai"
 )
 
 // openAIDone is the sentinel payload that terminates a stream. Both OpenAI and
@@ -27,8 +28,12 @@ const finishContentFilter = "content_filter"
 // truncation, and a truncated instance of a schema is invalid JSON.
 const finishStop = "stop"
 
+// finishError is the finish_reason OpenRouter emits when an upstream provider
+// fails after HTTP 200 headers were already sent.
+const finishError = "error"
+
 // openAICompatible speaks the Chat Completions wire format shared by OpenAI,
-// xAI, and LM Studio.
+// xAI, OpenRouter, and LM Studio.
 //
 // Why chat/completions and not OpenAI's newer Responses API: OpenAI now
 // recommends /v1/responses for new projects and calls chat/completions
@@ -52,6 +57,10 @@ func newXAI(cfg ProviderConfig, h *http.Client) provider {
 	return &openAICompatible{id: XAI, baseURL: xaiBaseURL, apiKey: strings.TrimSpace(cfg.APIKey), http: h}
 }
 
+func newOpenRouter(cfg ProviderConfig, h *http.Client) provider {
+	return &openAICompatible{id: OpenRouter, baseURL: openRouterBaseURL, apiKey: strings.TrimSpace(cfg.APIKey), http: h}
+}
+
 type openAIMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
@@ -64,7 +73,9 @@ type openAIRequest struct {
 	// OpenAI's reasoning models require it over the older max_tokens, and xAI's
 	// docs mark max_tokens deprecated in its favor.
 	MaxCompletionTokens int `json:"max_completion_tokens,omitempty"`
-	// LM Studio documents max_tokens rather than max_completion_tokens.
+	// MaxTokens is used by LM Studio (which documents max_tokens rather than
+	// max_completion_tokens) and OpenRouter (most OpenRouter endpoints advertise
+	// max_tokens rather than max_completion_tokens in supported_parameters).
 	MaxTokens int `json:"max_tokens,omitempty"`
 	TTL       int `json:"ttl,omitempty"`
 	// Temperature is omitted when the caller didn't set one, which is
@@ -79,6 +90,14 @@ type openAIRequest struct {
 	// unconstrained request is byte-for-byte what it was before schemas
 	// existed.
 	ResponseFormat *openAIResponseFormat `json:"response_format,omitempty"`
+	// Provider carries OpenRouter routing preferences. Only set when OpenRouter
+	// runs a schema-constrained call, so OpenRouter routes exclusively to
+	// endpoints that enforce structured outputs.
+	Provider *openAIProviderPrefs `json:"provider,omitempty"`
+}
+
+type openAIProviderPrefs struct {
+	RequireParameters bool `json:"require_parameters,omitempty"`
 }
 
 // openAIResponseFormat asks for a schema-constrained reply. Both providers
@@ -103,8 +122,48 @@ type openAIJSONSchema struct {
 	Schema json.RawMessage `json:"schema"`
 }
 
+// openAIWireError carries a provider error delivered inside an HTTP 200 JSON
+// or SSE payload (OpenAI/xAI mid-stream errors, and OpenRouter errors on both
+// non-streaming and streaming calls).
+type openAIWireError struct {
+	Code     json.RawMessage `json:"code"`
+	Type     string          `json:"type"`
+	Message  string          `json:"message"`
+	Metadata struct {
+		ErrorType string `json:"error_type"`
+	} `json:"metadata"`
+}
+
+func (e *openAIWireError) format(apiKey string) string {
+	var parts []string
+	if len(e.Code) > 0 && !isJSONNull(e.Code) {
+		if s, ok := jsonString(e.Code); ok {
+			if s = strings.TrimSpace(s); s != "" {
+				parts = append(parts, s)
+			}
+		} else if raw := strings.TrimSpace(string(e.Code)); raw != "" {
+			parts = append(parts, raw)
+		}
+	}
+	kind := strings.TrimSpace(e.Metadata.ErrorType)
+	if kind == "" {
+		kind = strings.TrimSpace(e.Type)
+	}
+	if kind != "" && (len(parts) == 0 || parts[0] != kind) {
+		parts = append(parts, kind)
+	}
+	if msg := strings.TrimSpace(e.Message); msg != "" {
+		parts = append(parts, msg)
+	}
+	if len(parts) == 0 {
+		return "unknown error"
+	}
+	return errorSnippet(strings.NewReader(strings.Join(parts, ": ")), apiKey)
+}
+
 type openAIResponse struct {
-	Model   string `json:"model"`
+	Model   string           `json:"model"`
+	Error   *openAIWireError `json:"error"`
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
@@ -113,7 +172,8 @@ type openAIResponse struct {
 			// distinct error rather than collapsing into "no text".
 			Refusal string `json:"refusal"`
 		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
+		FinishReason string           `json:"finish_reason"`
+		Error        *openAIWireError `json:"error"`
 	} `json:"choices"`
 }
 
@@ -127,15 +187,13 @@ type openAIStreamChunk struct {
 			Content string `json:"content"`
 			Refusal string `json:"refusal"`
 		} `json:"delta"`
-		FinishReason string `json:"finish_reason"`
+		FinishReason string           `json:"finish_reason"`
+		Error        *openAIWireError `json:"error"`
 	} `json:"choices"`
 	// Error carries a failure that happened after the 200 headers - a
 	// mid-stream capacity problem, say. postJSON can't see those, so the status
 	// seam doesn't apply and it's handled here.
-	Error *struct {
-		Type    string `json:"type"`
-		Message string `json:"message"`
-	} `json:"error"`
+	Error *openAIWireError `json:"error"`
 }
 
 func (p *openAICompatible) setAuth(h http.Header) {
@@ -144,7 +202,12 @@ func (p *openAICompatible) setAuth(h http.Header) {
 	}
 }
 
-func (p *openAICompatible) url() string { return p.baseURL + "/v1/chat/completions" }
+func (p *openAICompatible) url() string {
+	if p.id == OpenRouter {
+		return p.baseURL + "/api/v1/chat/completions"
+	}
+	return p.baseURL + "/v1/chat/completions"
+}
 
 func (p *openAICompatible) requestBody(req Request, model string) openAIRequest {
 	// These providers accept a system role in the messages array, so the
@@ -160,10 +223,15 @@ func (p *openAICompatible) requestBody(req Request, model string) openAIRequest 
 		Temperature:         req.Temperature,
 		ResponseFormat:      openAIResponseFormatFor(req.Schema),
 	}
-	if p.id == LMStudio {
+	if p.id == LMStudio || p.id == OpenRouter {
 		body.MaxTokens = req.MaxTokens
 		body.MaxCompletionTokens = 0
+	}
+	if p.id == LMStudio {
 		body.TTL = p.ttlSeconds
+	}
+	if p.id == OpenRouter && req.Schema != nil {
+		body.Provider = &openAIProviderPrefs{RequireParameters: true}
 	}
 	return body
 }
@@ -190,6 +258,9 @@ func (p *openAICompatible) complete(ctx context.Context, req Request, model stri
 		return Response{}, schemaRequestError(p.id, model, req.Schema, err)
 	}
 
+	if out.Error != nil {
+		return Response{}, fmt.Errorf("llm: %s: provider error: %s", p.id, out.Error.format(p.apiKey))
+	}
 	if len(out.Choices) == 0 {
 		// A 200 carrying no choices is a parser or provider-shape problem, not
 		// a model with nothing to say. Returning an empty Response would hide
@@ -197,6 +268,13 @@ func (p *openAICompatible) complete(ctx context.Context, req Request, model stri
 		return Response{}, fmt.Errorf("llm: %s: response contained no text", p.id)
 	}
 	choice := out.Choices[0]
+
+	if choice.Error != nil {
+		return Response{}, fmt.Errorf("llm: %s: provider error: %s", p.id, choice.Error.format(p.apiKey))
+	}
+	if choice.FinishReason == finishError {
+		return Response{}, fmt.Errorf("llm: %s: provider returned finish_reason %q", p.id, finishError)
+	}
 
 	// A refusal or a filtered completion is a real answer from the model, just
 	// not a usable one - so name which it was instead of reporting the generic
@@ -260,11 +338,7 @@ func (p *openAICompatible) stream(ctx context.Context, req Request, model string
 			return fmt.Errorf("llm: %s: decode stream chunk: %w", p.id, err)
 		}
 		if chunk.Error != nil {
-			msg := chunk.Error.Message
-			if msg == "" {
-				msg = chunk.Error.Type
-			}
-			return fmt.Errorf("llm: %s: stream failed: %s", p.id, msg)
+			return fmt.Errorf("llm: %s: stream failed: %s", p.id, chunk.Error.format(p.apiKey))
 		}
 		if chunk.Model != "" {
 			respModel = chunk.Model
@@ -277,6 +351,12 @@ func (p *openAICompatible) stream(ctx context.Context, req Request, model string
 			return nil
 		}
 		c := chunk.Choices[0]
+		if c.Error != nil {
+			return fmt.Errorf("llm: %s: stream failed: %s", p.id, c.Error.format(p.apiKey))
+		}
+		if c.FinishReason == finishError {
+			return fmt.Errorf("llm: %s: stream failed: finish_reason %q", p.id, finishError)
+		}
 		if c.FinishReason == finishContentFilter {
 			filtered = true
 		}

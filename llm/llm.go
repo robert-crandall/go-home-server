@@ -1,5 +1,5 @@
-// Package llm calls OpenAI, Anthropic, xAI, or a local LM Studio server so apps don't
-// each rebuild the HTTP plumbing.
+// Package llm calls OpenAI, Anthropic, xAI, OpenRouter, or a local LM Studio
+// server so apps don't each rebuild the HTTP plumbing.
 //
 // The seam matches the one the mcp package uses: this package owns *transport*
 // (auth headers, request/response marshaling, provider selection, error shape)
@@ -52,9 +52,9 @@
 // Deliberately not here: embeddings, retries, and token/cost accounting. Each
 // is additive later; none has a caller today. A non-2xx response - a 429 or a
 // 529, say - surfaces as an *Error with Status set, which is the seam an app
-// uses if it ever wants to retry. A provider failure reported mid-stream, after
-// the 200 headers are already out, can't be one; it comes back as a plain
-// error.
+// uses if it ever wants to retry. A provider failure reported after HTTP 200
+// headers are already out (mid-stream on any provider, or on OpenRouter
+// non-streaming calls) can't be one; it comes back as a plain error.
 //
 // General tool calling isn't here either, and isn't planned. Anthropic's
 // transport uses a forced tool call to implement Schema on older models, but that is a
@@ -83,10 +83,11 @@ import (
 type ProviderID string
 
 const (
-	OpenAI    ProviderID = "openai"
-	Anthropic ProviderID = "anthropic"
-	XAI       ProviderID = "xai"
-	LMStudio  ProviderID = "lmstudio"
+	OpenAI     ProviderID = "openai"
+	Anthropic  ProviderID = "anthropic"
+	XAI        ProviderID = "xai"
+	OpenRouter ProviderID = "openrouter"
+	LMStudio   ProviderID = "lmstudio"
 )
 
 // Role is a message author. These are the only three accepted values; a
@@ -230,22 +231,24 @@ type LMStudioConfig struct {
 type Config struct {
 	// Default is the provider used when a Request doesn't name one. Optional;
 	// see New for how the default is resolved.
-	Default   ProviderID
-	OpenAI    ProviderConfig
-	Anthropic ProviderConfig
-	XAI       ProviderConfig
-	LMStudio  LMStudioConfig
-	envErr    error
+	Default    ProviderID
+	OpenAI     ProviderConfig
+	Anthropic  ProviderConfig
+	XAI        ProviderConfig
+	OpenRouter ProviderConfig
+	LMStudio   LMStudioConfig
+	envErr     error
 }
 
 // ConfigFromEnv reads configuration from the environment. It honors a local
 // .env via config.LoadDotEnv (the same search the app uses) but does not
 // require the full app config.
 //
-//   - LLM_PROVIDER: default provider ("openai" | "anthropic" | "xai" | "lmstudio"). Optional.
+//   - LLM_PROVIDER: default provider ("openai" | "anthropic" | "xai" | "openrouter" | "lmstudio"). Optional.
 //   - OPENAI_API_KEY / OPENAI_MODEL
 //   - ANTHROPIC_API_KEY / ANTHROPIC_MODEL
 //   - XAI_API_KEY / XAI_MODEL
+//   - OPENROUTER_API_KEY / OPENROUTER_MODEL
 //   - LMSTUDIO_BASE_URL / LMSTUDIO_MODEL / LMSTUDIO_API_KEY (optional)
 //   - LMSTUDIO_TTL_SECONDS: non-negative integer; zero or unset omits ttl.
 //
@@ -266,6 +269,10 @@ func ConfigFromEnv() Config {
 		XAI: ProviderConfig{
 			APIKey: os.Getenv("XAI_API_KEY"),
 			Model:  os.Getenv("XAI_MODEL"),
+		},
+		OpenRouter: ProviderConfig{
+			APIKey: os.Getenv("OPENROUTER_API_KEY"),
+			Model:  os.Getenv("OPENROUTER_MODEL"),
 		},
 		LMStudio: LMStudioConfig{
 			BaseURL: os.Getenv("LMSTUDIO_BASE_URL"),
@@ -347,6 +354,7 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 		{OpenAI, cfg.OpenAI, newOpenAI},
 		{Anthropic, cfg.Anthropic, newAnthropic},
 		{XAI, cfg.XAI, newXAI},
+		{OpenRouter, cfg.OpenRouter, newOpenRouter},
 	} {
 		if !e.cfg.configured() {
 			continue
@@ -370,7 +378,7 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 	}
 
 	if len(c.providers) == 0 {
-		return nil, fmt.Errorf("llm: no provider configured (set one of OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY, LMSTUDIO_BASE_URL)")
+		return nil, fmt.Errorf("llm: no provider configured (set one of OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY, OPENROUTER_API_KEY, LMSTUDIO_BASE_URL)")
 	}
 
 	switch {
@@ -423,8 +431,9 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 // caller must treat a non-nil error as "discard what I already emitted".
 //
 // A non-2xx response is an *Error, same as Complete. A failure the provider
-// reports mid-stream, after its 200 headers are already out, is a plain error -
-// there is no status to attach by then.
+// reports after HTTP 200 headers are already out (mid-stream on any provider,
+// or on OpenRouter non-streaming calls) is a plain error - there is no wire
+// status to attach by then.
 //
 // Note that the client's timeout bounds the whole stream, not just the
 // response headers - the default is two minutes (see defaultTimeout). An app
@@ -492,7 +501,7 @@ func (c *Client) resolve(req Request) (provider, string, error) {
 // reshuffles between runs is miserable to read).
 func (c *Client) configuredList() string {
 	got := make([]string, 0, len(c.providers))
-	for _, id := range []ProviderID{OpenAI, Anthropic, XAI, LMStudio} {
+	for _, id := range []ProviderID{OpenAI, Anthropic, XAI, OpenRouter, LMStudio} {
 		if _, ok := c.providers[id]; ok {
 			got = append(got, string(id))
 		}
