@@ -142,9 +142,9 @@ go-home-server/
   registers tools as plain typed Go functions (`mcp.AddTool`), and the resulting
   binary is dual-mode - run it bare (or `serve`) to speak MCP over stdio to a
   desktop client, or use `list`/`call` to exercise tools from a shell. Install it
-  wherever you like (`$HOME/bin/<app>-mcp` is the convention `mcp.AppName`
-  assumes); it reads `~/.config/<app>.json` for the app's URL and token (env vars
-  still override).
+  wherever you like (`$HOME/.local/bin/<app>-mcp` is the convention
+  `mcp.AppName` assumes); it reads `~/.config/<app>.json` for the app's URL and
+  token (env vars still override).
   Tools are thin clients of the app's own HTTP API via the `apiclient` package
   (authed with a `/api/tokens` personal access token), so they reuse the app's
   auth, validation, and business logic instead of forking it - and never touch
@@ -481,11 +481,12 @@ go run ./cmd/mcp                      # serve MCP over stdio
 
 The MCP server is a CLI you keep around, so build it somewhere on your PATH and
 rebuild whenever you change a tool. `mcp.AppName` assumes the convention
-`$HOME/bin/<app>-mcp`:
+`$HOME/.local/bin/<app>-mcp`:
 
 ```bash
 # from your app repo
-go build -o "$HOME/bin/my-app-mcp" ./cmd/mcp
+mkdir -p "$HOME/.local/bin"
+go build -o "$HOME/.local/bin/my-app-mcp" ./cmd/mcp
 ```
 
 The name comes from the Go module path (`github.com/you/my-app` -> `my-app-mcp`),
@@ -537,19 +538,22 @@ wins, while a stale `.env` in whatever directory you're standing in doesn't
 quietly hijack an installed binary. The client is built once per process, so
 restart the MCP server after editing the config.
 
-Wire it into Claude Desktop's `claude_desktop_config.json` (stdio transport).
-Use an absolute path - desktop clients exec the command directly, so `~` won't
-expand:
+Wire it into your MCP client config (stdio transport). With `~/.local/bin` on
+your `PATH`, a bare binary name works across hosts:
 
 ```json
 {
   "mcpServers": {
     "my-app": {
-      "command": "/Users/you/bin/my-app-mcp"
+      "command": "my-app-mcp"
     }
   }
 }
 ```
+
+For GUI desktop clients like Claude Desktop whose default `PATH` doesn't include
+`~/.local/bin`, use the full path (e.g. `/Users/you/.local/bin/my-app-mcp`) -
+desktop clients exec the command directly, so `~` won't expand.
 
 No `env` block needed - that's what `~/.config/my-app.json` is for.
 
