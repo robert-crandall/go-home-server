@@ -10,7 +10,7 @@ require (
 	github.com/joho/godotenv v1.5.1
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/pressly/goose/v3 v3.30.2
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/image v0.49.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/term v0.49.0
